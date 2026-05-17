@@ -121,7 +121,7 @@ public class ServerConnection: Connection, HTTPServerDelegate, FramerEventClient
         switch state {
         case .connected:
             break
-        case .waiting:
+        case .waiting(_):
             break
         case .failed(let error):
             print("server connection error: \(error ?? WSError(type: .protocolError, message: "default error, no extra data", code: 0))") //handleError(error)
@@ -138,6 +138,8 @@ public class ServerConnection: Connection, HTTPServerDelegate, FramerEventClient
         case .cancelled:
             print("server connection cancelled!")
             //broadcast(event: .cancelled)
+        case .peerClosed(_):
+            delegate?.didReceive(event: .disconnected(self, "Connection closed by peer", UInt16(FrameOpCode.connectionClose.rawValue)))
         }
     }
     

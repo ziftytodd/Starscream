@@ -1,10 +1,24 @@
+//////////////////////////////////////////////////////////////////////////////////////////////////
 //
 //  WSEngine.swift
 //  Starscream
 //
-//  Created by Dalton Cherry on 6/15/19.
+//  Created by Dalton Cherry on 6/15/19
 //  Copyright © 2019 Vluxe. All rights reserved.
 //
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//  http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+//////////////////////////////////////////////////////////////////////////////////////////////////
 
 import Foundation
 
@@ -17,17 +31,18 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
     private let certPinner: CertificatePinning?
     private let headerChecker: HeaderValidator
     private var request: URLRequest!
-    
+
     private let frameHandler = FrameCollector()
     private var didUpgrade = false
     private var secKeyValue = ""
     private let writeQueue = DispatchQueue(label: "com.vluxe.starscream.writequeue")
     private let mutex = DispatchSemaphore(value: 1)
     private var canSend = false
-    
+    private var isConnecting = false
+
     weak var delegate: EngineDelegate?
     public var respondToPingWithPong: Bool = true
-    
+
     public init(transport: Transport,
                 certPinner: CertificatePinning? = nil,
                 headerValidator: HeaderValidator = FoundationSecurity(),
@@ -43,19 +58,20 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
         framer.updateCompression(supports: compressionHandler != nil)
         frameHandler.delegate = self
     }
-    
+
     public func register(delegate: EngineDelegate) {
         self.delegate = delegate
     }
-    
+
     public func start(request: URLRequest) {
         mutex.wait()
+        let isConnecting = self.isConnecting
         let isConnected = canSend
         mutex.signal()
-        if isConnected {
+        if isConnecting || isConnected {
             return
         }
-        
+
         self.request = request
         transport.register(delegate: self)
         framer.register(delegate: self)
@@ -64,9 +80,12 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
         guard let url = request.url else {
             return
         }
+        mutex.wait()
+        self.isConnecting = true
+        mutex.signal()
         transport.connect(url: url, timeout: request.timeoutInterval, certificatePinning: certPinner)
     }
-    
+
     public func stop(closeCode: UInt16 = CloseCode.normal.rawValue) {
         let capacity = MemoryLayout<UInt16>.size
         var pointer = [UInt8](repeating: 0, count: capacity)
@@ -77,16 +96,20 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
             self?.forceStop()
         })
     }
-    
+
     public func forceStop() {
+        mutex.wait()
+        isConnecting = false
+        mutex.signal()
+
         transport.disconnect()
     }
-    
+
     public func write(string: String, completion: (() -> ())?) {
         let data = string.data(using: .utf8)!
         write(data: data, opcode: .textFrame, completion: completion)
     }
-    
+
     public func write(data: Data, opcode: FrameOpCode, completion: (() -> ())?) {
         writeQueue.async { [weak self] in
             guard let s = self else { return }
@@ -96,23 +119,23 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
             if !canWrite {
                 return
             }
-            
+
             var isCompressed = false
             var sendData = data
             if let compressedData = s.compressionHandler?.compress(data: data) {
                 sendData = compressedData
                 isCompressed = true
             }
-            
+
             let frameData = s.framer.createWriteFrame(opcode: opcode, payload: sendData, isCompressed: isCompressed)
             s.transport.write(data: frameData, completion: {_ in
                 completion?()
             })
         }
     }
-    
+
     // MARK: - TransportEventClient
-    
+
     public func connectionChanged(state: ConnectionState) {
         switch state {
         case .connected:
@@ -138,12 +161,18 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
                 }
             }
         case .cancelled:
+            mutex.wait()
+            isConnecting = false
+            mutex.signal()
+
             broadcast(event: .cancelled)
+        case .peerClosed(let error):
+            broadcast(event: .peerClosed(error))
         }
     }
-    
+
     // MARK: - HTTPHandlerDelegate
-    
+
     public func didReceiveHTTP(event: HTTPEvent) {
         switch event {
         case .success(let headers):
@@ -152,6 +181,7 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
                 return
             }
             mutex.wait()
+            isConnecting = false
             didUpgrade = true
             canSend = true
             mutex.signal()
@@ -167,9 +197,9 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
             handleError(error)
         }
     }
-    
+
     // MARK: - FramerEventClient
-    
+
     public func frameProcessed(event: FrameEvent) {
         switch event {
         case .frame(let frame):
@@ -178,13 +208,13 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
             handleError(error)
         }
     }
-    
+
     // MARK: - FrameCollectorDelegate
-    
+
     public func decompress(data: Data, isFinal: Bool) -> Data? {
         return compressionHandler?.decompress(data: data, isFinal: isFinal)
     }
-    
+
     public func didForm(event: FrameCollector.Event) {
         switch event {
         case .text(let string):
@@ -205,11 +235,11 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
             handleError(error)
         }
     }
-    
+
     private func broadcast(event: WebSocketEvent) {
         delegate?.didReceive(event: event)
     }
-    
+
     //This call can be coming from a lot of different queues/threads.
     //be aware of that when modifying shared variables
     private func handleError(_ error: Error?) {
@@ -218,16 +248,17 @@ FrameCollectorDelegate, HTTPHandlerDelegate {
         } else {
             stop()
         }
-        
+
         delegate?.didReceive(event: .error(error))
     }
-    
+
     private func reset() {
         mutex.wait()
+        isConnecting = false
         canSend = false
         didUpgrade = false
         mutex.signal()
     }
-    
-    
+
+
 }
